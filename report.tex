@@ -1,0 +1,388 @@
+\documentclass[12pt, a4paper]{article}
+
+% ── Packages ──────────────────────────────────────────────────────────────────
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=black, urlcolor=blue, citecolor=black}
+\usepackage{booktabs}
+\usepackage{parskip}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{listings}
+\usepackage{xcolor}
+
+% ── Page style ────────────────────────────────────────────────────────────────
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{ArXiv Co-authorship PageRank}
+\lhead{Big Data — AMD Course}
+\cfoot{\thepage}
+
+% ══════════════════════════════════════════════════════════════════════════════
+\begin{document}
+
+% ── 1. TITLE PAGE ─────────────────────────────────────────────────────────────
+\begin{titlepage}
+    \centering
+    \vspace*{2cm}
+
+    {\LARGE \textbf{Università degli Studi di Milano}} \\[0.5cm]
+
+    \rule{\linewidth}{0.5mm} \\[0.4cm]
+    {\Huge \textbf{Link Analysis on the ArXiv Dataset}} \\[0.3cm]
+    {\large Co-authorship PageRank with PySpark} \\
+    \rule{\linewidth}{0.5mm} \\[2cm]
+
+    \begin{minipage}{0.45\textwidth}
+        \begin{flushleft}
+            \textbf{Student} \\
+            Arash Karimi \\
+            ID: 58656A
+        \end{flushleft}
+    \end{minipage}
+    \hfill
+    \begin{minipage}{0.45\textwidth}
+        \begin{flushright}
+            \textbf{Course} \\
+            Algorithms for Massive Datasets \\
+            Dario Malchiodi \\
+            A.Y. 2025--2026
+        \end{flushright}
+    \end{minipage}
+
+    \vfill
+
+    \href{https://github.com/arashkarimi1999/Algorithms-for-massive-datasets-project}{
+        \texttt{github.com/arashkarimi1999/Algorithms-for-massive-datasets-project}
+    }
+\end{titlepage}
+
+% ── 2. ANTI-PLAGIARISM DECLARATION ────────────────────────────────────────────
+\newpage
+\section*{Declaration}
+\addcontentsline{toc}{section}{Declaration}
+
+I declare that this material, which I now submit for assessment, is entirely my own
+work and has not been taken from the work of others, save and to the extent that
+such work has been cited and acknowledged within the text of my work, and including
+any code produced using generative AI systems. I understand that plagiarism,
+collusion, and copying are grave and serious offences in the university and accept
+the penalties that would be imposed should I engage in plagiarism, collusion or
+copying. This assignment, or any part of it, has not been previously submitted by
+me or any other person for assessment on this or any other course of study.
+
+% ── 3. TABLE OF CONTENTS ──────────────────────────────────────────────────────
+\newpage
+\tableofcontents
+
+% ── 4. DATASET AND DATA ORGANIZATION ──────────────────────────────────────────
+\newpage
+\section{Dataset and Data Organization}
+
+\subsection{Dataset}
+
+The ArXiv dataset is published by Cornell University and is available on
+Kaggle\footnote{\url{https://www.kaggle.com/datasets/Cornell-University/arxiv}}
+under the Public Domain license. Because the full corpus exceeds 1.1\,TB, Kaggle
+distributes only a metadata snapshot in JSON format, with one record per paper.
+Each record exposes the following fields:
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Field} & \textbf{Description} \\
+\midrule
+\texttt{id}           & ArXiv paper identifier \\
+\texttt{submitter}    & Who submitted the paper \\
+\texttt{authors}      & Author list (raw string) \\
+\texttt{title}        & Paper title \\
+\texttt{comments}     & Additional info (pages, figures, etc.) \\
+\texttt{journal-ref}  & Journal publication details \\
+\texttt{doi}          & Digital Object Identifier \\
+\texttt{abstract}     & Paper abstract \\
+\texttt{categories}   & ArXiv subject categories \\
+\texttt{versions}     & Submission version history \\
+\texttt{authors\_parsed} & Structured author list: \texttt{[[last, first, affil], \ldots]} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Notably, the dataset contains \textbf{no citation or reference data}. There are
+no links between papers recording which work cites which. A citation graph, the
+most natural substrate for PageRank in academic literature, is therefore not
+constructible from this snapshot. Instead, this project uses
+\textbf{co-authorship} as the linking relation: two authors are connected if they
+have jointly published at least one paper in the corpus.
+
+Only two fields are consumed by the pipeline: \texttt{id} (to group authors by
+paper) and \texttt{authors\_parsed} (to extract structured author names). All
+other fields are discarded at read time via explicit schema projection.
+
+\subsection{Data Organization}
+
+The metadata is modelled as an \textbf{undirected, unweighted co-authorship graph}:
+
+\begin{itemize}
+    \item \textbf{Vertices}: unique authors, identified by their canonical name
+          constructed as \texttt{"\{first\} \{last\}"} from \texttt{authors\_parsed}.
+    \item \textbf{Edges}: an edge $\{u, v\}$ exists if authors $u$ and $v$ have
+          co-authored at least one paper. Multiple co-authored papers between the
+          same pair collapse into a single edge (unweighted).
+\end{itemize}
+
+To emulate an undirected graph within Spark's directed-edge model, each
+co-authorship pair $\{u, v\}$ is represented as two directed edges $(u \to v)$ and
+$(v \to u)$, ensuring PageRank mass flows symmetrically across every link.
+
+\section{Pre-processing}
+
+The raw JSON snapshot contains noise that must be removed before graph construction.
+Four filtering steps are applied sequentially in \texttt{ingestion.py}:
+
+\begin{enumerate}
+
+    \item \textbf{Null author removal.} Records where \texttt{authors\_parsed} is
+          \texttt{null} are dropped. These correspond to malformed or incomplete
+          submissions that carry no authorship information.
+
+    \item \textbf{Single-author paper removal.} Papers with exactly one author
+          contribute no edges to the co-authorship graph and are excluded.
+
+    \item \textbf{Mega-collaboration cap.} Papers listing more than
+          \texttt{MAX\_AUTHORS\_PER\_PAPER = 20} authors are dropped. A paper
+          with $N$ authors produces $\binom{N}{2} = \frac{N(N-1)}{2}$ edges;
+          large collaborations such as ATLAS or CMS experiments routinely list
+          thousands of authors, which would generate billions of edges and make
+          the graph construction intractable. The cap of 20 authors limits the
+          worst-case edge contribution to 190 edges per paper.
+
+    \item \textbf{Malformed name filtering.} After constructing the canonical name
+          string \texttt{"\{first\} \{last\}"} via \texttt{concat\_ws} and
+          \texttt{trim}, any author whose name resolves to an empty string is
+          discarded. This catches entries where both name fields are absent or
+          whitespace-only.
+
+\end{enumerate}
+
+All four steps use native Spark SQL functions with no UDFs, keeping the
+transformations within the Catalyst optimizer and avoiding serialization overhead.
+
+\section{Algorithm and Implementation}
+
+\subsection{PageRank}
+
+PageRank models a random surfer who, at each step, either follows a random
+outgoing link with probability $1 - d$ or teleports to a uniformly random
+vertex with probability $d$ (the reset probability). At convergence, the
+rank of a vertex $v$ is:
+
+\begin{equation}
+    r(v) = \frac{d}{N} + (1 - d) \sum_{u \in \text{in}(v)} \frac{r(u)}{\deg(u)}
+\end{equation}
+
+where $N$ is the total number of vertices, $\text{in}(v)$ is the set of
+vertices with an edge pointing to $v$, and $\deg(u)$ is the out-degree of $u$.
+The parameters used in this project are $d = 0.15$ and a maximum of 10
+iterations, which are standard values from the original formulation.
+
+\subsection{Iterative PySpark Implementation}
+
+PageRank is implemented as a iterative Spark job in \texttt{pagerank\_runner.py}.
+Each iteration proceeds in three steps:
+
+\begin{enumerate}
+    \item \textbf{Contribution computation.} The edge DataFrame is joined with
+          the current rank DataFrame on the source vertex, then joined with the
+          pre-computed out-degree table. Each edge $(u \to v)$ contributes
+          $r(u) / \deg(u)$ to vertex $v$. Contributions are aggregated by
+          destination vertex via \texttt{groupBy} and \texttt{sum}.
+
+    \item \textbf{Rank update.} The vertex DataFrame is left-joined with the
+          aggregated contributions. Dangling vertices (those with no incoming
+          edges in a given iteration) receive a contribution of zero via
+          \texttt{coalesce}. The new rank is then computed as:
+          \[
+              r_{\text{new}}(v) = \frac{d}{N} + (1 - d) \cdot \texttt{rank\_sum}(v)
+          \]
+
+    \item \textbf{Checkpointing.} The updated rank DataFrame is checkpointed to
+          disk at the end of every iteration. Without this, Spark's lazy
+          evaluation accumulates the full computation history into a single DAG
+          that grows linearly with the number of iterations, eventually causing
+          stack overflows or excessive planning time.
+\end{enumerate}
+
+The out-degree table is computed once before the loop and persisted to
+\texttt{MEMORY\_AND\_DISK}, since it is reused in every iteration.
+Initial ranks are set uniformly to $1/N$.
+
+\subsection{Graph Construction}
+
+Edges are built in \texttt{graph\_builder.py} using a self-join on paper ID.
+The per-paper author table is repartitioned by \texttt{paper\_id} before the
+join so that all authors of the same paper land on the same partition,
+minimising shuffle volume. A lexicographic filter (\texttt{a.author < b.author})
+ensures each unordered pair is produced exactly once, after which a reversed
+copy is unioned to emulate an undirected graph. Both the vertex and edge
+DataFrames are persisted to \texttt{MEMORY\_AND\_DISK} before PageRank begins
+to prevent recomputation across iterations.
+
+\section{Scalability}
+
+The pipeline is designed to scale beyond the Colab environment to larger
+deployments without structural changes. The key decisions that support this are
+described below.
+
+\textbf{Schema projection.} The ArXiv snapshot contains ten fields per record,
+but only \texttt{id} and \texttt{authors\_parsed} are declared in the read
+schema. Spark reads and deserialises only those two columns, reducing I/O and
+memory pressure proportionally to the number of discarded fields. This is the
+single largest performance gain for a dataset of this size.
+
+\textbf{Self-join with lexicographic deduplication.} Edge construction avoids
+any driver-side collection or UDF. The self-join on \texttt{paper\_id} runs
+entirely within the Spark executor pool and is compatible with the Catalyst
+optimizer. The lexicographic filter (\texttt{a.author < b.author}) halves the
+intermediate result set before deduplication, reducing both shuffle volume and
+the size of the final edge DataFrame.
+
+\textbf{Tunable parameters.} All resource and algorithm parameters are
+externalized to a \texttt{.env} file and read at runtime through
+\texttt{config.py}. Parameters such as \texttt{SPARK\_SHUFFLE\_PARTITIONS},
+\texttt{SPARK\_REPARTITION\_COUNT}, and \texttt{SPARK\_DRIVER\_MEMORY} can be
+adjusted to match the available cluster resources without modifying any source
+module.
+
+\textbf{Checkpoint strategy.} Each PageRank iteration produces a new rank
+DataFrame derived from the previous one. Without intervention, the logical plan
+grows by one join and one aggregation per iteration, making planning and
+execution progressively slower. Checkpointing the rank DataFrame to disk after
+every iteration truncates the lineage and keeps the execution plan constant in
+size regardless of the number of iterations.
+
+\section{Experiments}
+
+\subsection{Environment and Configuration}
+
+The pipeline was executed on Google Colab using a single-node PySpark session
+configured as \texttt{local[2]} with 8\,GB of driver memory. The full parameter
+configuration is listed below.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+\texttt{SPARK\_DRIVER\_MEMORY}    & 8g \\
+\texttt{SPARK\_SHUFFLE\_PARTITIONS} & 16 \\
+\texttt{SPARK\_REPARTITION\_COUNT} & 32 \\
+\texttt{NUM\_VCPUS}               & 2 \\
+\texttt{MAX\_AUTHORS\_PER\_PAPER}  & 20 \\
+\texttt{PAGERANK\_MAX\_ITER}      & 10 \\
+\texttt{PAGERANK\_RESET\_PROB}    & 0.15 \\
+\texttt{TOP\_N\_RESULTS}          & 1000 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Pipeline Timings}
+
+Each stage was timed independently. The bottleneck is the graph construction,
+which involves a large self-join followed by two \texttt{distinct()} passes
+over a 30-million-edge DataFrame.
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Stage} & \textbf{Time (s)} \\
+\midrule
+Dataset download  & 74.8 \\
+Ingestion         & 40.3 \\
+Graph construction & 223.4 \\
+PageRank (10 iter.) & 960.5 \\
+\midrule
+\textbf{Total} & \textbf{1302.9} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+After the four pre-processing filters, 2{,}490{,}756 papers were retained from
+the full snapshot. The resulting graph contains 1{,}855{,}685 vertices
+(unique authors) and 30{,}151{,}322 edges (co-authorship links, bidirectional).
+
+\section{Results and Discussion}
+
+\subsection{Top-Ranked Authors}
+
+The ten highest-scoring authors after 10 iterations are shown below.
+
+\begin{center}
+\begin{tabular}{@{}clr@{}}
+\toprule
+\textbf{Rank} & \textbf{Author} & \textbf{PageRank} \\
+\midrule
+1  & Yang Liu         & 0.000162 \\
+2  & Takashi Taniguchi & 0.000142 \\
+3  & Kenji Watanabe   & 0.000138 \\
+4  & Wei Wang         & 0.000129 \\
+5  & Wei Zhang        & 0.000105 \\
+6  & Yu Zhang         & 0.000098 \\
+7  & Hao Wang         & 0.000094 \\
+8  & Yang Li          & 0.000091 \\
+9  & Wei Li           & 0.000089 \\
+10 & Wei Chen         & 0.000088 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The ranking broadly reflects two complementary patterns. First, it captures
+high-volume collaborators: researchers who publish frequently across large teams
+accumulate edges from many directions, which in an undirected PageRank setting
+translates directly into higher scores. Second, names that are very common in
+East Asian research communities (such as Wei Wang, Yang Liu, or Wei Zhang) are
+almost certainly aggregating citations across multiple distinct individuals,
+since the pipeline uses the string \texttt{"\{first\} \{last\}"} as the vertex
+identifier with no further disambiguation. As a result, the top ranks are
+dominated by common Chinese names, which inflates their apparent centrality
+relative to researchers with more distinctive names.
+
+\subsection{Limitations}
+
+The model has three main limitations. First, all edges are unweighted: a single
+co-authored paper and a decade-long collaboration of dozens of papers produce the
+same edge. A weighted variant, where edge weight reflects the number of shared
+papers, would give a more faithful picture of collaboration strength.
+
+Second, there is no time dimension. The graph is built from the entire ArXiv
+corpus without regard to when papers were published, so an author who was prolific
+in 2000 but has since retired contributes the same structural influence as someone
+publishing today.
+
+Third, name disambiguation is done purely by string matching on the canonical
+\texttt{"\{first\} \{last\}"} form extracted from \texttt{authors\_parsed}. Common
+names aggregate multiple individuals into a single vertex, artificially boosting
+their rank. Proper disambiguation would require external identifiers such as
+ORCID or institutional affiliation data, neither of which is present in this
+dataset.
+
+\section{Conclusion}
+
+This project implemented a full co-authorship PageRank pipeline on the ArXiv
+dataset using PySpark, running end to end on a single Colab session in under
+22 minutes. The graph constructed from 2.5 million multi-author papers contains
+roughly 1.9 million author vertices and 30 million co-authorship edges. PageRank
+converged in 10 iterations, producing a ranking where the top positions are
+shared between high-frequency collaborators and genuine cross-disciplinary hubs
+such as Taniguchi and Watanabe. The main caveat is that name ambiguity distorts
+the top of the ranking, a problem that is difficult to address without additional
+identity metadata. The pipeline is designed to scale beyond Colab: all parameters
+are externalised, the graph is fully distributed in Spark, and no data is
+collected to the driver before the final output step.
+
+\end{document}
